@@ -6,6 +6,7 @@ Reads the server list from the Pelican status-page feed, pings each server
 subdomain. Standard library only.
 """
 import html
+import http.client
 import json
 import logging
 import os
@@ -189,11 +190,37 @@ def bedrock_ping(host, port, timeout):
     return {"motd": f[1], "protocol": num(2), "version": f[3], "online": num(4), "max": num(5),
             "level": f[7] if len(f) > 7 else "", "gamemode": f[8] if len(f) > 8 else ""}
 
+MAX_BEDROCK_BYTES = 64 * 1024
+
 def bedrock_http_status(host, port, timeout):
-    """Modern Bedrock (NetherNet): unauthenticated GET /v1/join over TCP returns the server's basic status."""
-    req = urllib.request.Request(f"http://{host}:{port}/v1/join", headers={"User-Agent": "livenet-status/1.0"})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        data = json.loads(r.read(65536).decode("utf-8", "replace"))
+    """Modern Bedrock (NetherNet): unauthenticated GET /v1/join over TCP returns the server's basic status.
+
+    The address belongs to a customer's server, so this never follows a redirect (it could point statusd at an
+    internal or tailnet address) and ignores proxy settings in the environment. http.client does neither. The whole
+    exchange has one deadline, and the answer is capped, so a server that trickles bytes cannot hold the probe open.
+    """
+    deadline = time.monotonic() + 2 * timeout
+    conn = http.client.HTTPConnection(host, port, timeout=timeout)
+    try:
+        conn.request("GET", "/v1/join", headers={"User-Agent": "livenet-status/1.0", "Connection": "close"})
+        sock = conn.sock  # kept here: http.client lets go of it once the response says the connection will close
+        resp = conn.getresponse()
+        if resp.status != 200:
+            raise ValueError(f"unexpected HTTP status {resp.status}")
+        raw = b""
+        while len(raw) <= MAX_BEDROCK_BYTES:
+            if resp.isclosed():  # http.client closes it by itself once the whole body has been read
+                break
+            _arm(sock, deadline)
+            chunk = resp.read1(4096)
+            if not chunk:
+                break
+            raw += chunk
+        else:
+            raise ValueError("response too large")
+    finally:
+        conn.close()
+    data = json.loads(raw.decode("utf-8", "replace"))
     if not isinstance(data, dict) or "players" not in data:
         raise ValueError("unexpected response")
     return data
