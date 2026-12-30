@@ -9,6 +9,18 @@
 # provider's plugin, then replace the tls line with:
 #     tls { dns cloudflare {env.CF_API_TOKEN} }
 
+# Rate limiting: the nginx example limits each visitor to a few requests a second, but Caddy needs an extra module
+# for that (a build that includes github.com/mholt/caddy-ratelimit). With it, add this inside the block below,
+# before reverse_proxy:
+#     rate_limit {
+#         zone statuspages {
+#             key    {remote_host}
+#             events 20
+#             window 5s
+#         }
+#     }
+# Without it, put the rate limit in front of Caddy (for example in Cloudflare) or use the nginx example.
+
 *.example.com {
     tls /etc/letsencrypt/live/statuspage-wildcard/fullchain.pem /etc/letsencrypt/live/statuspage-wildcard/privkey.pem
     reverse_proxy 127.0.0.1:8081 {
