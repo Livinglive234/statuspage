@@ -95,19 +95,31 @@ def _varint(n):
         if not n:
             return out
 
-def _read_exact(sock, n):
+# A customer server could answer one byte at a time, each just inside the socket timeout, and keep a probe
+# (and everything waiting on it) alive for as long as it likes. Every read therefore also checks one overall
+# deadline for the whole probe.
+MAX_STATUS_BYTES = 256 * 1024  # a modded server's mod list can be big; 4 MB was far more than any real answer
+
+def _arm(sock, deadline):
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise TimeoutError("overall deadline reached")
+    sock.settimeout(left)
+
+def _read_exact(sock, n, deadline):
     buf = b""
     while len(buf) < n:
+        _arm(sock, deadline)
         chunk = sock.recv(n - len(buf))
         if not chunk:
             raise ConnectionError("closed")
         buf += chunk
     return buf
 
-def _read_varint(sock):
+def _read_varint(sock, deadline):
     n = shift = 0
     while True:
-        b = _read_exact(sock, 1)[0]
+        b = _read_exact(sock, 1, deadline)[0]
         n |= (b & 0x7F) << shift
         if not b & 0x80:
             return n
@@ -125,6 +137,7 @@ def _proxy_v2_header(sock):
     return PROXY_V2_SIG + b"\x21\x11" + struct.pack(">H", len(addrs)) + addrs
 
 def server_list_ping(host, port, timeout, proxy_protocol=False, server_name=None):
+    deadline = time.monotonic() + 2 * timeout  # connecting plus reading, in total
     with socket.create_connection((host, port), timeout=timeout) as s:
         s.settimeout(timeout)
         if proxy_protocol:
@@ -133,10 +146,10 @@ def server_list_ping(host, port, timeout, proxy_protocol=False, server_name=None
         hb = (server_name or host).encode()
         data = b"\x00" + _varint(765) + _varint(len(hb)) + hb + struct.pack(">H", port) + _varint(1)
         s.sendall(_varint(len(data)) + data + b"\x01\x00")
-        length = _read_varint(s)
-        if length > 4 * 1024 * 1024:
+        length = _read_varint(s, deadline)
+        if length > MAX_STATUS_BYTES:
             raise ValueError("response too large")
-        body = _read_exact(s, length)
+        body = _read_exact(s, length, deadline)
     # body: varint packet id, varint string length, json
     i = 0
     while body[i] & 0x80:
@@ -285,13 +298,22 @@ class Checker:
         key = hostname
         with self.guard:
             lock = self.locks.setdefault(key, threading.Lock())
-        with lock:  # one probe per server at a time, others reuse its result
+        hit = self.cache.get(key)
+        if hit and time.time() - hit[0] < self.cfg["status_ttl"]:
+            return hit[1]
+        # One probe per server at a time; the others reuse its result. A probe is capped by its own deadline, but
+        # a visitor does not wait on it for more than a second: they get the last answer, or "offline" if there is none.
+        if not lock.acquire(timeout=1):
+            return hit[1] if hit else {"online": False}
+        try:
             hit = self.cache.get(key)
             if hit and time.time() - hit[0] < self.cfg["status_ttl"]:
                 return hit[1]
             result = self._probe(entry, hostname)
             self.cache[key] = (time.time(), result)
             return result
+        finally:
+            lock.release()
 
     def _probe(self, entry, hostname):
         ip = self.cfg["nodes"].get(entry.get("node"))
