@@ -8,6 +8,6 @@
     "namespace": "LiveNet\\StatusPage",
     "class": "StatusPagePlugin",
     "panels": ["admin", "server"],
-    "update_url": "https://hub.pelican.dev/plugins/statuspage/update.json",
+    "update_url": "https://pelican.dev/plugins/statuspage/update.json",
     "api_version": 1
 }
